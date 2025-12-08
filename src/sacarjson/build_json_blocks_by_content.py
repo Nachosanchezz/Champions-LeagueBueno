@@ -56,6 +56,12 @@ BLOCKS = {
         BASE_DIR / "transfermarkt" / "tfmkt_cl_fairplay_1992_2025.csv",
         BASE_DIR / "transfermarkt" / "tfmkt_goals_per_match_alltime.csv",
     ],
+
+    # 6) CONTEXTO GLOBAL
+    "ucl_block_contexto_global": [
+        BASE_DIR / "uefa" / "ucl_seasons_overview_1992_2025.csv",
+        BASE_DIR / "transfermarkt" / "tfmkt_ucl_historical_participation.csv",
+    ],
 }
 
 def detect_provider(path: Path) -> str:
