@@ -306,7 +306,7 @@ def answer_with_rag(question: str, k: int = 5) -> Dict[str, Any]:
 
 # ==========================
 # CLI DE PRUEBA
-# ==========================
+# ===========================
 
 if __name__ == "__main__":
     print(">>> Chat RAG Champions League (DeepSeek + FAISS). Escribe 'salir' para terminar.")
