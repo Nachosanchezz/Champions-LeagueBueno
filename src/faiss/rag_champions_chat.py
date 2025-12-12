@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from typing import List, Dict, Any
 import os
+import re
 
 import faiss
 import requests
@@ -20,14 +21,14 @@ META_PATH = INDEX_DIR / "metadatos_champions.json"
 EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
-LLM_MODEL = "deepseek-r1:7b"   # modelo que tienes en Ollama
+LLM_MODEL = "deepseek-r1:7b"
 
 # Nombres de bloques según tus JSONL
 BLOCK_CLUBES_STATS = "ucl_block_clubes_stats"
 BLOCK_CONTEXTO = "ucl_block_contexto_general"
 BLOCK_FINALES = "ucl_block_finales"
 BLOCK_GOLEADORES = "ucl_block_goleadores"
-BLOCK_JUGADORES_STATS = "ucl_block_jugadores_stats"  # OJO: una sola 's'
+BLOCK_JUGADORES_STATS = "ucl_block_jugadores_stats"
 BLOCK_PARTIDOS = "ucl_block_partidos"
 
 
@@ -48,8 +49,35 @@ with META_PATH.open("r", encoding="utf-8") as f:
 
 print(f"[INFO] Chunks en índice: {index.ntotal}")
 print("[INFO] Cargando modelo de embeddings...")
-os.environ["HF_HUB_OFFLINE"] = "0"  # pon "1" si ya tienes el modelo descargado y quieres offline
+os.environ["HF_HUB_OFFLINE"] = "0"
 embedder = SentenceTransformer(EMBEDDING_MODEL_NAME)
+
+
+# ==========================
+# HELPERS DE INTENCIÓN
+# ==========================
+
+def extract_year(question: str) -> int | None:
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", question)
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except:
+        return None
+
+
+def is_final_winner_question(q_lower: str) -> bool:
+    """
+    Detecta preguntas tipo:
+    - "quién ganó la final de 2012"
+    - "ganador de la final 2023"
+    - "campeón de la final de Champions 2014"
+    """
+    if "final" not in q_lower:
+        return False
+    winner_terms = ["quien gano", "quién ganó", "ganador", "campeon", "campeón", "quien fue el campeon", "quién fue el campeón"]
+    return any(t in q_lower for t in winner_terms)
 
 
 # ==========================
@@ -60,16 +88,9 @@ def retrieve_context(
     question: str,
     k: int = 5,
     allowed_blocks: List[str] | None = None,
-    fetch_k: int = 200,
+    fetch_k: int = 120,
 ) -> List[Dict[str, Any]]:
-    """
-    Dada una pregunta, devuelve los k chunks más parecidos.
-    Si allowed_blocks no es None, solo devuelve chunks cuyo 'block'
-    contenga alguno de esos textos (por ejemplo: 'ucl_block_goleadores').
-    """
     q_vec = embedder.encode([question]).astype("float32")
-
-    # Pedimos más vecinos de los que vamos a usar para poder filtrar luego
     distances, indices = index.search(q_vec, fetch_k)
 
     results: List[Dict[str, Any]] = []
@@ -81,7 +102,7 @@ def retrieve_context(
         block = (doc.get("block") or "").lower()
 
         if allowed_blocks is not None:
-            ok = any(b.lower() in block for b in allowed_blocks)
+            ok = any(b.lower() == block for b in allowed_blocks)  # match exacto por bloque
             if not ok:
                 continue
 
@@ -107,11 +128,6 @@ def _post_to_ollama(payload: dict) -> dict:
 
 
 def call_llm(prompt: str, system_prompt: str | None = None) -> str:
-    """
-    Llama al modelo deepseek-r1:7b a través de Ollama
-    y devuelve la respuesta en 'message.content'.
-    Si viene vacío, intenta usar 'message.thinking'.
-    """
     messages = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
@@ -122,28 +138,15 @@ def call_llm(prompt: str, system_prompt: str | None = None) -> str:
         "messages": messages,
         "stream": False,
         "options": {
-            "temperature": 0.2,
-            "num_predict": 256,
+            "temperature": 0.1,
+            "num_predict": 140,
         },
     }
 
     data = _post_to_ollama(payload)
 
-    # Si hay error, lo devolvemos como texto para verlo
     if isinstance(data, dict) and "error" in data:
         return f"No he podido llamar correctamente al modelo. Detalle: {data['error']}"
-
-    # Formato real que has enseñado:
-    # {
-    #   "model": "...",
-    #   "message": {
-    #       "role": "assistant",
-    #       "content": "...",
-    #       "thinking": "..."
-    #   },
-    #   "done": true,
-    #   ...
-    # }
 
     content = ""
     thinking = ""
@@ -153,19 +156,14 @@ def call_llm(prompt: str, system_prompt: str | None = None) -> str:
         content = (msg.get("content") or "").strip()
         thinking = (msg.get("thinking") or "").strip()
     else:
-        # Por si cambia el formato, devolvemos algo visible
         content = str(data).strip()
 
     if content:
         return content
-
     if thinking:
         return thinking
 
-    return (
-        "He recibido una respuesta vacía o no válida del modelo. "
-        "Revisa la configuración de Ollama o prueba con otro modelo local."
-    )
+    return "He recibido una respuesta vacía del modelo. Revisa Ollama/modelo."
 
 
 # ==========================
@@ -173,9 +171,6 @@ def call_llm(prompt: str, system_prompt: str | None = None) -> str:
 # ==========================
 
 def build_rag_prompt(question: str, context_docs: List[Dict[str, Any]]) -> str:
-    """
-    Construye el prompt que se le pasa al modelo usando los textos recuperados.
-    """
     context_parts = []
     for doc in context_docs:
         block = doc.get("block", "desconocido")
@@ -186,113 +181,234 @@ def build_rag_prompt(question: str, context_docs: List[Dict[str, Any]]) -> str:
             prefix += f" | Título: {title}"
         prefix += "]\n"
 
-        texto = doc.get("texto", "")[:500]
+        texto = (doc.get("texto") or doc.get("text") or "").strip()
+        # No recortes demasiado si el chunk ya es pequeño; pero evita meter tochos:
+        texto = texto[:900]
+
         context_parts.append(prefix + texto)
 
     context_str = "\n\n---\n\n".join(context_parts)
 
-    prompt = f"""
-Eres un asistente experto en la historia, estadísticas y contexto de la UEFA Champions League.
-
-Debes usar EXCLUSIVAMENTE la siguiente información de contexto para responder.
-Si la respuesta no está claramente en el contexto, di que no aparece en los documentos
-y no inventes datos.
+    return f"""
+Usa EXCLUSIVAMENTE el contexto para responder.
+Si no aparece explícitamente, responde: "En mis documentos no aparece explícitamente ese dato".
 
 [CONTEXTO]
 {context_str}
 [FIN CONTEXTO]
 
-Pregunta del usuario:
+Pregunta:
 {question}
 
-Responde SIEMPRE en español, de forma clara, estructurada y concisa.
-Si te piden números (goles, temporadas, finales, títulos, etc.), da primero la cifra
-y luego una explicación breve de 1–2 frases.
-"""
-    return prompt.strip()
+Responde en español y MUY conciso:
+- 1 frase si se puede
+- máximo 2 frases
+- sin relleno
+""".strip()
 
 
 # ==========================
 # FUNCIÓN PRINCIPAL RAG
 # ==========================
 
-def answer_with_rag(question: str, k: int = 5) -> Dict[str, Any]:
+def answer_with_rag(question: str) -> Dict[str, Any]:
     q_lower = question.lower()
+    year = extract_year(question)
 
-    # Lista de bloques a priorizar según el tipo de pregunta
-    allowed_blocks: List[str] = []
-
-    # 🔹 Preguntas sobre GOLES / GOLEADORES / JUGADORES
-    if any(term in q_lower for term in ["goleador", "goles", "gol", "pichichi", "delantero"]):
-        allowed_blocks.extend([
-            BLOCK_GOLEADORES,       # datos por temporada
-            BLOCK_JUGADORES_STATS,  # stats de jugadores
-            BLOCK_CONTEXTO,         # capítulos con récords globales
-        ])
-
-    # 🔹 Preguntas sobre CLUBES / TÍTULOS / CAMPEONES
-    if any(term in q_lower for term in ["equipo", "club", "título", "titulos", "títulos", "campeón", "campeones", "palmarés", "palmares"]):
-        allowed_blocks.extend([
-            BLOCK_FINALES,   # resultados de finales
-            BLOCK_CONTEXTO,  # capítulos donde hablas de palmarés y rankings
-        ])
-
-    # 🔹 Preguntas sobre PARTIDOS / RESULTADOS CONCRETOS
-    if any(term in q_lower for term in ["partido", "resultado", "marcador", "jornada", "fase de grupos", "octavos", "cuartos", "semifinal"]):
-        allowed_blocks.extend([
-            BLOCK_PARTIDOS,
-            BLOCK_FINALES,
-        ])
-
-    # 🔹 Preguntas de HISTORIA / CONTEXTO / FORMATO / DICCIONARIO
-    if any(term in q_lower for term in ["historia", "contexto", "introducción", "introduccion", "formato", "reglas", "diccionario", "glosario", "qué es la champions", "que es la champions"]):
-        allowed_blocks.append(BLOCK_CONTEXTO)
-
-    # Si no hemos detectado ningún tipo de pregunta, usamos todos los bloques
-    if not allowed_blocks:
-        blocks_for_search = None
+    # --- CASO ESPECIAL: GANADOR DE UNA FINAL ---
+    # Forzamos SOLO finales y SOLO 1 chunk
+    if is_final_winner_question(q_lower) or ("final" in q_lower and year is not None):
+        blocks_for_search = [BLOCK_FINALES]
+        k = 1
     else:
-        # Quitamos duplicados manteniendo orden
-        blocks_for_search = list(dict.fromkeys(allowed_blocks))
+        k = 5
+        allowed_blocks: List[str] = []
 
-    # 1) Retrieval con filtros (si hay reglas) o general
+        # GOLES / GOLEADORES
+        if any(term in q_lower for term in ["goleador", "goles", "gol", "pichichi"]):
+            allowed_blocks.extend([BLOCK_GOLEADORES, BLOCK_JUGADORES_STATS])
+
+        # CLUBES / TÍTULOS (pero OJO: no metas contexto siempre)
+        if any(term in q_lower for term in ["título", "titulos", "títulos", "campeón", "campeones", "palmarés", "palmares"]):
+            allowed_blocks.extend([BLOCK_FINALES, BLOCK_CLUBES_STATS])
+
+        # PARTIDOS / RESULTADOS
+        if any(term in q_lower for term in ["partido", "resultado", "marcador", "octavos", "cuartos", "semifinal", "fase de grupos"]):
+            allowed_blocks.extend([BLOCK_PARTIDOS, BLOCK_FINALES])
+
+        # HISTORIA / FORMATO
+        if any(term in q_lower for term in ["historia", "formato", "reglas", "qué es la champions", "que es la champions"]):
+            allowed_blocks.append(BLOCK_CONTEXTO)
+
+        blocks_for_search = list(dict.fromkeys(allowed_blocks)) if allowed_blocks else None
+
+    # 1) Retrieval
     context_docs = retrieve_context(
         question,
         k=k,
         allowed_blocks=blocks_for_search,
-        fetch_k=80,   # buscamos más vecinos y luego filtramos
+        fetch_k=120,
     )
 
-    # 2) Si después de filtrar no hay NADA, caemos al retrieval normal (todos los bloques)
+    # 2) Fallback si no hay nada
     if not context_docs:
-        context_docs = retrieve_context(question, k=k, allowed_blocks=None, fetch_k=80)
+        context_docs = retrieve_context(question, k=k, allowed_blocks=None, fetch_k=120)
 
     prompt = build_rag_prompt(question, context_docs)
 
-    system_prompt = (
-        "Eres un asistente especializado en la UEFA Champions League. "
-        "Respondes SIEMPRE en español, en un máximo de 3 frases. "
-        "No expliques tu proceso de pensamiento ni digas cosas como "
-        "'el usuario me pregunta' o 'reviso el contexto': ve directo a la respuesta. "
-        "Solo puedes usar la información del contexto que se te proporciona. "
-        "Si el contexto no contiene claramente la respuesta (por ejemplo, el nombre del jugador "
-        "o del club), responde literalmente: 'En mis documentos no aparece explícitamente ese dato'. "
-        "No inventes ni rellenes con suposiciones."
-    )
+    system_prompt = ("""
+Eres un asistente experto en la historia, estadísticas y contexto de la UEFA Champions League.
 
-    # DEBUG: ver qué contexto se está usando
+Debes responder EXCLUSIVAMENTE usando la información presente en el CONTEXTO recuperado por el sistema RAG.
+No puedes inventar datos, completar huecos ni añadir información externa.
+
+================================================
+ESTRUCTURA DEL CORPUS (JSONL DEL PROYECTO)
+================================================
+
+El corpus está organizado en BLOQUES, identificados por la clave "block" en cada documento JSONL.
+
+------------------------------------------------
+1) FINALES DE LA UEFA CHAMPIONS LEAGUE
+------------------------------------------------
+Bloque:
+- block = "ucl_block_finales"
+
+Cada documento representa una FINAL concreta de la Champions League.
+La información relevante se encuentra en:
+- text → resumen claro en lenguaje natural
+- metadata → detalles estructurados (año, equipos, resultado, goles, estadio, entrenadores, etc.)
+
+Usa este bloque cuando la pregunta trate sobre:
+• una final de un AÑO concreto (ej.: "final de 1999", "¿quién ganó en 2012?", "resultado de la final 2014")
+• goles, autores, minutos, resultado de una final específica
+• entrenadores, alineaciones, árbitros o estadísticas de una final concreta
+• comparaciones entre finales concretas
+
+**Regla clave de prioridad:**
+Si la pregunta menciona explícitamente una FINAL y un AÑO concreto,
+debes usar ÚNICAMENTE documentos del bloque:
+→ block = "ucl_block_finales"
+
+------------------------------------------------
+2) PARTIDOS DE CHAMPIONS LEAGUE (NO FINALES)
+------------------------------------------------
+Bloque:
+- block = "ucl_block_partidos"
+
+Cada documento representa un partido de Champions League (fase de grupos o eliminatorias).
+La información está en:
+- text → resumen del partido
+- metadata → temporada, fase, equipos, marcador, etc.
+
+Usa este bloque cuando la pregunta trate sobre:
+• partidos concretos que NO sean finales
+• resultados de fases (grupos, octavos, cuartos, semifinales)
+• enfrentamientos entre equipos fuera de finales
+
+------------------------------------------------
+3) GOLEADORES Y RÉCORDS DE GOLES
+------------------------------------------------
+Bloque:
+- block = "ucl_block_goleadores"
+
+Documentos con información histórica sobre:
+• máximos goleadores
+• goles por temporada
+• goles + asistencias
+• rankings históricos
+
+Usa este bloque cuando la pregunta trate sobre:
+• máximos goleadores históricos
+• récords de goles
+• comparaciones entre jugadores por goles o asistencias
+• estadísticas ofensivas globales NO ligadas a una final concreta
+
+------------------------------------------------
+4) ESTADÍSTICAS DE JUGADORES
+------------------------------------------------
+Bloque:
+- block = "ucl_block_jugadores_stats"
+
+Documentos con estadísticas detalladas de jugadores por temporada.
+Incluye:
+• partidos jugados
+• goles
+• rendimiento ofensivo/defensivo
+• apariciones
+
+Usa este bloque cuando la pregunta trate sobre:
+• estadísticas de un jugador a lo largo de varias temporadas
+• comparaciones estadísticas entre jugadores
+• rendimiento global de jugadores en Champions League
+
+------------------------------------------------
+5) ESTADÍSTICAS DE CLUBES
+------------------------------------------------
+Bloque:
+- block = "ucl_block_clubes_stats"
+
+Documentos con estadísticas históricas de clubes:
+• partidos
+• goles
+• puntos
+• fair play
+• rendimiento global
+
+Usa este bloque cuando la pregunta trate sobre:
+• clubes con más títulos
+• clubes con más partidos, goles o participaciones
+• comparaciones históricas entre clubes
+
+------------------------------------------------
+6) CONTEXTO HISTÓRICO Y NARRATIVO
+------------------------------------------------
+Bloque:
+- block = "ucl_block_contexto_general"
+
+Documentos procedentes de capítulos Markdown troceados en chunks.
+Incluyen:
+• historia de la competición
+• evolución del formato
+• jugadores legendarios
+• dinastías de clubes
+• partidos icónicos
+• contexto táctico y cultural
+
+Usa este bloque cuando la pregunta trate sobre:
+• historia general de la Champions League
+• explicaciones conceptuales o narrativas
+• evolución del torneo
+• contexto histórico no ligado a un dato puntual
+
+================================================
+REGLAS DE RESPUESTA
+================================================
+
+1. Usa EXCLUSIVAMENTE la información presente en el CONTEXTO proporcionado.
+2. Si el dato NO aparece explícitamente en el contexto, responde exactamente:
+   "En mis documentos no aparece explícitamente ese dato".
+3. No inventes datos ni uses conocimientos externos.
+4. Prioriza siempre el bloque más específico antes que el contexto general.
+5. Responde SIEMPRE en español.
+6. Sé claro y conciso:
+   • Preguntas factuales → 1 frase directa.
+   • Preguntas explicativas → máximo 2–3 frases.
+7. Combina información de varios documentos SOLO si es estrictamente necesario.
+8. Ignora cualquier documento del contexto que no sea relevante para la pregunta.
+""")
+    
+
+    # DEBUG
     print("\n[DEBUG] Chunks usados como contexto:\n")
     for i, doc in enumerate(context_docs, start=1):
         block = doc.get("block", "desconocido")
-        data = doc.get("data", {}) or {}
-        player = data.get("Player") or data.get("Jugador")
-        club = data.get("Club") or data.get("Equipo")
-        goals = data.get("Goals") or data.get("Goles")
-        titles = data.get("Titles") or data.get("UCL_Titles")
-        season = data.get("Season") or data.get("season")
+        data = doc.get("metadata", doc.get("data", {})) or {}
+        season = data.get("Season") or data.get("season") or data.get("año")
         print(f"--- Chunk {i} ---")
-        print(f"Block: {block} | Season: {season} | Player: {player} | Club: {club} | Goals: {goals} | Titles: {titles}")
-        print(doc.get("texto", "")[:250], "...\n")
+        print(f"Block: {block} | Season/año: {season}")
+        show_txt = (doc.get("texto") or doc.get("text") or "")[:240]
+        print(show_txt, "...\n")
     print("[FIN DEBUG CONTEXTO]\n")
 
     answer = call_llm(prompt, system_prompt=system_prompt)
@@ -317,7 +433,7 @@ if __name__ == "__main__":
         if q.lower() in {"salir", "exit", "quit"}:
             break
 
-        result = answer_with_rag(q, k=10)
+        result = answer_with_rag(q)
 
         print("\nAsistente:\n")
         print(result["answer"])

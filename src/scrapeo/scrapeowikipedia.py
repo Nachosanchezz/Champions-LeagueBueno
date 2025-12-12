@@ -121,20 +121,17 @@ def normalize_match_table(df: pd.DataFrame, season_label: str, stage_hint: str =
         df[colmap["stage"]].astype(str) if colmap["stage"] else stage_hint
     )
 
-    home_goals_list, away_goals_list, extra_time_list, pens_list = [], [], [], []
+    home_goals_list, away_goals_list = [], []
 
     for s in out["Score"]:
         hg, ag, et, pe = clean_score(s)
         home_goals_list.append(hg)
         away_goals_list.append(ag)
-        extra_time_list.append(et)
-        pens_list.append(pe)
+        
 
     out["Home_goals"] = home_goals_list
     out["Away_goals"] = away_goals_list
-    out["Extra_time"] = extra_time_list
-    out["Penalties"] = pens_list
-
+    
     return out
 
 
@@ -247,7 +244,7 @@ if __name__ == "__main__":
         matches["Season_year"] = matches["Season"].apply(extract_season_year)
 
          # 🔥 DROP DE LAS COLUMNAS VACÍAS
-        matches.drop(columns=["Date", "Stage"], errors="ignore", inplace=True)
+        matches.drop(columns=["Date", "Stage", "Extra_time", "Penalties"], errors="ignore", inplace=True)
 
         # Reordenar columnas
         col_order = [
@@ -267,7 +264,7 @@ if __name__ == "__main__":
         other_cols = [c for c in matches.columns if c not in base_cols]
         matches = matches[base_cols + other_cols]
 
-        out_file = "data/ucl_matches_wikipedia_final.csv"
+        out_file = "data/ucl_matches_wikipedia.csv"
         matches.to_csv(out_file, index=False)
         print(f"\n✅ CSV de partidos guardado en: {out_file}")
         print(f"   Nº filas: {matches.shape[0]}, Nº columnas: {matches.shape[1]}")

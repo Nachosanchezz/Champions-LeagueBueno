@@ -59,34 +59,28 @@ def load_records_from_jsonl(path: Path):
 
 def record_to_text(rec: dict) -> str:
     """
-    Convierte un registro (de tus JSONL de Champions) a texto plano
-    para el embedding.
+    Convierte un registro JSONL a texto para embeddings.
+    PRIORIDAD: si existe 'text' (nuevo formato), usamos eso.
     """
-    # Caso contexto markdown
+    # ✅ Nuevo formato (id, block, text, metadata)
+    txt = rec.get("text")
+    if isinstance(txt, str) and txt.strip():
+        return txt.strip()
+
+    # ✅ Formato antiguo de markdown troceado (contexto_json.py)
     if rec.get("type") == "context_markdown":
         title = rec.get("chapter_title", "Contexto Champions")
         chunk = rec.get("text", "")
-        return f"{title}\n\n{chunk}"
+        return f"{title}\n\n{chunk}".strip()
 
-    # Caso filas de CSV -> rec["data"] y rec["block"]
+    # ✅ Fallback formato antiguo (block + data)
     data = rec.get("data", {})
     block = rec.get("block", "")
-
     partes = [f"[BLOQUE: {block}]"]
-
-    for k in (
-        "Season", "season", "stage", "home_team", "away_team",
-        "Player", "Club", "Opponent", "Match", "Round", "Result"
-    ):
-        if k in data and str(data[k]).strip():
-            partes.append(f"{k}: {data[k]}")
-
-    if len(partes) == 1:
-        extra = " | ".join(f"{k}={v}" for k, v in data.items() if str(v).strip())
+    extra = " | ".join(f"{k}={v}" for k, v in data.items() if str(v).strip())
+    if extra:
         partes.append(extra)
-
-    return "\n".join(partes)
-
+    return "\n".join(partes).strip()
 
 # ==========================
 # MAIN
